@@ -1,5 +1,5 @@
 # Estágio 1: Build da aplicação Java
-FROM eclipse-temurin:21-jdk-alpine AS builder
+FROM eclipse-temurin:25-jdk-alpine AS builder
 WORKDIR /app
 COPY .mvn/ .mvn
 COPY mvnw pom.xml ./
@@ -8,7 +8,7 @@ COPY src ./src
 RUN ./mvnw clean package -DskipTests
 
 # Estágio 2: Imagem leve de produção
-FROM eclipse-temurin:21-jre-alpine
+FROM eclipse-temurin:25-jre-alpine
 WORKDIR /app
 RUN addgroup -S devusa && adduser -S devusa -G devusa
 USER devusa
