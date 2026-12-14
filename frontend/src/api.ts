@@ -30,10 +30,17 @@ export const api = {
     items: { variantId: string; quantity: number }[];
   }): Promise<Order | null> {
     try {
+      const { idempotencyKey, ...body } = payload;
+      const key = idempotencyKey || (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `idemp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       const res = await fetch(`${API_BASE}/orders/checkout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': key
+        },
+        body: JSON.stringify(body)
       });
       if (!res.ok) return null;
       return await res.json();

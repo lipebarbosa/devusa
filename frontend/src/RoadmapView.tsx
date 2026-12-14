@@ -54,9 +54,9 @@ const ROADMAP_ITEMS: RoadmapItem[] = [
   {
     week: 'Semanas 8–9',
     title: 'Order Hexagonal, Máquina de Estados & Pagamento',
-    status: 'IN_PROGRESS',
-    details: 'Já ativo no MVP: OrderStatus FSM, snapshot de preço/nome e Idempotency-Key no checkout. Próximo passo: FakePaymentGateway e compensação automática.',
-    tags: ['State Machine', 'Idempotency-Key', 'Saga', 'Payment']
+    status: 'DONE',
+    details: 'Concluído: OrderStatus FSM, snapshot de preço/nome, porta PaymentGateway + FakePaymentGateway, separação transacional, compensação, tratamento de timeout ambíguo, Idempotency-Key no header (V5), Testcontainers/JaCoCo e ADR 006.',
+    tags: ['State Machine', 'Idempotency-Key', 'Saga', 'Payment', 'ADR 006']
   },
   {
     week: 'Semanas 10 & 13',
