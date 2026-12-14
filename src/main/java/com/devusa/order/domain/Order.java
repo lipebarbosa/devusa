@@ -71,6 +71,11 @@ public class Order {
         this.items.add(item);
     }
 
+    public void updateTotalAmount(BigDecimal totalAmount) {
+        this.totalAmount = Objects.requireNonNull(totalAmount);
+        this.updatedAt = Instant.now();
+    }
+
     public void transitionTo(OrderStatus nextStatus) {
         if (!this.status.canTransitionTo(nextStatus)) {
             throw new IllegalStateException(

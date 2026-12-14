@@ -7,22 +7,24 @@ import java.util.UUID;
 
 import com.devusa.order.domain.Order;
 import com.devusa.order.domain.OrderStatus;
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
 
 public class OrderDtos {
 
     public record CheckoutRequest(
             @NotBlank String customerName,
             @NotBlank @Email String customerEmail,
-            String idempotencyKey,
-            @NotEmpty List<CheckoutItemRequest> items
+            @NotEmpty @Valid List<CheckoutItemRequest> items
     ) {}
 
     public record CheckoutItemRequest(
-            UUID variantId,
-            int quantity
+            @NotNull UUID variantId,
+            @Positive int quantity
     ) {}
 
     public record OrderResponse(
@@ -64,7 +66,6 @@ public class OrderDtos {
     ) {}
 
     public record TransitionRequest(
-            OrderStatus nextStatus
+            @NotNull OrderStatus nextStatus
     ) {}
 }
-

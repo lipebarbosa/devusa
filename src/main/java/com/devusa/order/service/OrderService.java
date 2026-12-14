@@ -1,142 +1,221 @@
 package com.devusa.order.service;
 
-import java.math.BigDecimal;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
-import com.devusa.catalog.domain.ProductVariant;
-import com.devusa.catalog.repository.ProductVariantRepository;
-import com.devusa.inventory.domain.InventoryItem;
-import com.devusa.inventory.repository.InventoryRepository;
-import com.devusa.order.domain.Order;
-import com.devusa.order.domain.OrderItem;
 import com.devusa.order.domain.OrderStatus;
 import com.devusa.order.dto.OrderDtos;
-import com.devusa.order.repository.OrderRepository;
+import com.devusa.order.port.PaymentGateway;
+import com.devusa.shared.idempotency.IdempotencyService;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
+/**
+ * Orchestrates the multi-step checkout saga:
+ * 1) Acquire idempotency lock & persist order + stock reservation (Transaction 1)
+ * 2) Invoke PaymentGateway outside any open database transaction
+ * 3) Confirm payment (PAGO + commit reservation) or compensate (CANCELADO + release reservation),
+ *    preserving reservation when gateway outcome is ambiguous (TIMEOUT).
+ */
 @Service
 public class OrderService {
 
-    private final OrderRepository orderRepository;
-    private final ProductVariantRepository variantRepository;
-    private final InventoryRepository inventoryRepository;
+    private static final String OPERATION_CHECKOUT = "CHECKOUT";
+
+    private final OrderTransactionService orderTransactionService;
+    private final PaymentGateway paymentGateway;
+    private final IdempotencyService idempotencyService;
 
     public OrderService(
-            OrderRepository orderRepository,
-            ProductVariantRepository variantRepository,
-            InventoryRepository inventoryRepository
+            OrderTransactionService orderTransactionService,
+            PaymentGateway paymentGateway,
+            IdempotencyService idempotencyService
     ) {
-        this.orderRepository = orderRepository;
-        this.variantRepository = variantRepository;
-        this.inventoryRepository = inventoryRepository;
+        this.orderTransactionService = orderTransactionService;
+        this.paymentGateway = paymentGateway;
+        this.idempotencyService = idempotencyService;
     }
 
-    @Transactional
-    public OrderDtos.OrderResponse checkout(OrderDtos.CheckoutRequest request, UUID userId) {
-        // Idempotência
-        if (request.idempotencyKey() != null && !request.idempotencyKey().isBlank()) {
-            Optional<Order> existing = orderRepository.findByIdempotencyKey(request.idempotencyKey().trim());
-            if (existing.isPresent()) {
-                return OrderDtos.OrderResponse.from(existing.get());
-            }
-        }
+    public OrderDtos.OrderResponse checkout(OrderDtos.CheckoutRequest request, UUID userId, String idempotencyKey) {
+        String userScope = IdempotencyService.resolveUserScope(userId, request.customerEmail());
+        String canonicalPayload = buildCanonicalCheckoutPayload(request);
 
-        BigDecimal total = BigDecimal.ZERO;
-        Order order = new Order(
-                UUID.randomUUID(),
-                userId,
-                request.customerName().trim(),
-                request.customerEmail().trim().toLowerCase(),
-                BigDecimal.ZERO,
-                request.idempotencyKey() != null ? request.idempotencyKey().trim() : null
+        IdempotencyService.AcquireResult acquisition = idempotencyService.acquire(
+                userScope,
+                OPERATION_CHECKOUT,
+                idempotencyKey,
+                canonicalPayload
         );
 
-        for (OrderDtos.CheckoutItemRequest itemReq : request.items()) {
-            if (itemReq.quantity() <= 0) {
-                throw new IllegalArgumentException("Quantidade deve ser maior que zero.");
+        if (acquisition instanceof IdempotencyService.AcquireResult.Replay replay) {
+            if (replay.httpStatus() == HttpStatus.CREATED.value()) {
+                return orderTransactionService.getOrder(replay.resourceId());
             }
-
-            ProductVariant variant = variantRepository.findById(itemReq.variantId())
-                    .orElseThrow(() -> new IllegalArgumentException("Variante não encontrada: " + itemReq.variantId()));
-
-            // Reserva de estoque atômica com lock pessimista
-            InventoryItem inventory = inventoryRepository.findByVariantIdForUpdate(variant.getId())
-                    .orElseThrow(() -> new IllegalStateException("Item de estoque não cadastrado"));
-
-            inventory.reserve(itemReq.quantity());
-            inventoryRepository.save(inventory);
-
-            BigDecimal unitPrice = variant.getEffectivePrice();
-            BigDecimal subtotal = unitPrice.multiply(BigDecimal.valueOf(itemReq.quantity()));
-            total = total.add(subtotal);
-
-            OrderItem orderItem = new OrderItem(
-                    UUID.randomUUID(),
-                    order,
-                    variant.getId(),
-                    variant.getProduct().getName(),
-                    variant.getSku(),
-                    unitPrice,
-                    itemReq.quantity()
+            throw PaymentProcessingException.fromSerialized(
+                    replay.resourceId(),
+                    replay.httpStatus(),
+                    replay.responseBody()
             );
-            order.addItem(orderItem);
         }
 
-        // Definir total definitivo calculado pelo backend
-        order = orderRepository.save(new Order(
-                order.getId(),
-                order.getUserId(),
-                order.getCustomerName(),
-                order.getCustomerEmail(),
-                total,
-                order.getIdempotencyKey()
-        ));
-        for (OrderItem item : order.getItems()) {
-            order.addItem(item);
+        UUID idempotencyRecordId = ((IdempotencyService.AcquireResult.Acquired) acquisition).recordId();
+
+        // Transação 1: criar pedido AGUARDANDO_PAGAMENTO e reservar estoque
+        OrderDtos.OrderResponse createdOrder;
+        try {
+            createdOrder = orderTransactionService.createOrderAndReserveStock(request, userId, idempotencyKey);
+        } catch (RuntimeException ex) {
+            idempotencyService.releaseOnFailure(idempotencyRecordId);
+            throw ex;
         }
 
-        return OrderDtos.OrderResponse.from(order);
+        // Chamada externa ao gateway — SEM transação de banco aberta
+        PaymentGateway.PaymentResult paymentResult = invokeGatewaySafely(createdOrder, idempotencyKey.trim());
+
+        // Transação 2: confirmar ou compensar conforme resultado
+        return switch (paymentResult.outcome()) {
+            case APPROVED -> {
+                OrderDtos.OrderResponse paidOrder = orderTransactionService.confirmOrderPaid(createdOrder.id());
+                idempotencyService.markCompleted(
+                        idempotencyRecordId,
+                        paidOrder.id(),
+                        HttpStatus.CREATED.value(),
+                        "OK"
+                );
+                yield paidOrder;
+            }
+            case DECLINED -> {
+                OrderDtos.OrderResponse cancelledOrder = orderTransactionService.compensateOrderCancelled(createdOrder.id());
+                PaymentProcessingException ex = new PaymentProcessingException(
+                        HttpStatus.UNPROCESSABLE_ENTITY,
+                        "Payment Declined",
+                        "PAYMENT_DECLINED",
+                        cancelledOrder.id(),
+                        cancelledOrder.status(),
+                        "DECLINED",
+                        paymentResult.failureReason() != null
+                                ? paymentResult.failureReason()
+                                : "Pagamento recusado pelo gateway."
+                );
+                idempotencyService.markCompleted(
+                        idempotencyRecordId,
+                        cancelledOrder.id(),
+                        HttpStatus.UNPROCESSABLE_ENTITY.value(),
+                        ex.serializeForIdempotency()
+                );
+                throw ex;
+            }
+            case UNAVAILABLE -> {
+                OrderDtos.OrderResponse cancelledOrder = orderTransactionService.compensateOrderCancelled(createdOrder.id());
+                PaymentProcessingException ex = new PaymentProcessingException(
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                        "Payment Gateway Unavailable",
+                        "PAYMENT_UNAVAILABLE",
+                        cancelledOrder.id(),
+                        cancelledOrder.status(),
+                        "UNAVAILABLE",
+                        paymentResult.failureReason() != null
+                                ? paymentResult.failureReason()
+                                : "Gateway de pagamento indisponível no momento."
+                );
+                idempotencyService.markCompleted(
+                        idempotencyRecordId,
+                        cancelledOrder.id(),
+                        HttpStatus.SERVICE_UNAVAILABLE.value(),
+                        ex.serializeForIdempotency()
+                );
+                throw ex;
+            }
+            case TIMEOUT -> {
+                // Ambiguidade: pagamento pode ter sido processado pelo gateway sem resposta recebida.
+                // Mantemos o pedido em AGUARDANDO_PAGAMENTO e NÃO liberamos a reserva de estoque até reconciliação/expiração.
+                PaymentProcessingException ex = new PaymentProcessingException(
+                        HttpStatus.GATEWAY_TIMEOUT,
+                        "Payment Gateway Timeout",
+                        "PAYMENT_TIMEOUT",
+                        createdOrder.id(),
+                        createdOrder.status(),
+                        "TIMEOUT",
+                        paymentResult.failureReason() != null
+                                ? paymentResult.failureReason()
+                                : "Timeout ao aguardar resposta do gateway; reserva mantida para reconciliação."
+                );
+                idempotencyService.markCompleted(
+                        idempotencyRecordId,
+                        createdOrder.id(),
+                        HttpStatus.GATEWAY_TIMEOUT.value(),
+                        ex.serializeForIdempotency()
+                );
+                throw ex;
+            }
+        };
     }
 
-    @Transactional
+    public OrderDtos.OrderResponse reconcilePayment(UUID orderId) {
+        OrderDtos.OrderResponse current = orderTransactionService.getOrder(orderId);
+        if (current.status() != OrderStatus.AGUARDANDO_PAGAMENTO) {
+            return current;
+        }
+
+        String idempotencyKey = orderTransactionService.getOrderIdempotencyKey(orderId);
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalStateException("Pedido não possui Idempotency-Key associada para reconciliação.");
+        }
+
+        // Chamada externa sem transação aberta
+        PaymentGateway.PaymentResult result = paymentGateway.checkStatus(orderId, idempotencyKey);
+
+        return switch (result.outcome()) {
+            case APPROVED -> orderTransactionService.confirmOrderPaid(orderId);
+            case DECLINED, UNAVAILABLE -> orderTransactionService.compensateOrderCancelled(orderId);
+            case TIMEOUT -> throw new PaymentProcessingException(
+                    HttpStatus.GATEWAY_TIMEOUT,
+                    "Payment Gateway Timeout",
+                    "PAYMENT_TIMEOUT",
+                    current.id(),
+                    current.status(),
+                    "TIMEOUT",
+                    "Status do pagamento ainda ambíguo no gateway."
+            );
+        };
+    }
+
     public OrderDtos.OrderResponse advanceStatus(UUID orderId, OrderStatus nextStatus) {
-        Order order = orderRepository.findWithItemsById(orderId)
-                .orElseThrow(() -> new IllegalArgumentException("Pedido não encontrado"));
-
-        order.transitionTo(nextStatus);
-
-        // Se foi pago, efetiva a baixa do estoque reservado
-        if (nextStatus == OrderStatus.PAGO) {
-            for (OrderItem item : order.getItems()) {
-                InventoryItem inventory = inventoryRepository.findByVariantIdForUpdate(item.getVariantId())
-                        .orElseThrow();
-                inventory.commitReservation(item.getQuantity());
-                inventoryRepository.save(inventory);
-            }
-        }
-
-        // Se foi cancelado ou expirado, libera a reserva
-        if (nextStatus == OrderStatus.CANCELADO || nextStatus == OrderStatus.EXPIRADO) {
-            for (OrderItem item : order.getItems()) {
-                InventoryItem inventory = inventoryRepository.findByVariantIdForUpdate(item.getVariantId())
-                        .orElseThrow();
-                inventory.releaseReservation(item.getQuantity());
-                inventoryRepository.save(inventory);
-            }
-        }
-
-        Order saved = orderRepository.save(order);
-        return OrderDtos.OrderResponse.from(saved);
+        return orderTransactionService.advanceStatus(orderId, nextStatus);
     }
 
-    @Transactional(readOnly = true)
+    public OrderDtos.OrderResponse getOrder(UUID orderId) {
+        return orderTransactionService.getOrder(orderId);
+    }
+
     public List<OrderDtos.OrderResponse> listRecentOrders() {
-        return orderRepository.findTop10ByOrderByCreatedAtDesc().stream()
-                .map(OrderDtos.OrderResponse::from)
-                .toList();
+        return orderTransactionService.listRecentOrders();
+    }
+
+    private PaymentGateway.PaymentResult invokeGatewaySafely(OrderDtos.OrderResponse createdOrder, String idempotencyKey) {
+        try {
+            return paymentGateway.charge(new PaymentGateway.PaymentCommand(
+                    createdOrder.id(),
+                    createdOrder.totalAmount(),
+                    createdOrder.customerEmail(),
+                    idempotencyKey
+            ));
+        } catch (RuntimeException ex) {
+            return PaymentGateway.PaymentResult.timeout(
+                    "Falha de comunicação/timeout com gateway de pagamento: " + ex.getMessage()
+            );
+        }
+    }
+
+    private String buildCanonicalCheckoutPayload(OrderDtos.CheckoutRequest request) {
+        String itemsSignature = request.items().stream()
+                .sorted(Comparator.comparing(OrderDtos.CheckoutItemRequest::variantId))
+                .map(i -> i.variantId() + ":" + i.quantity())
+                .collect(Collectors.joining(","));
+        return request.customerName().trim()
+                + "|" + request.customerEmail().trim().toLowerCase()
+                + "|" + itemsSignature;
     }
 }
-
