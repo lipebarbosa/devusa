@@ -1,5 +1,10 @@
 package com.devusa.shared.web;
 
+import java.net.URI;
+import java.util.Map;
+import java.util.UUID;
+
+import com.devusa.shared.idempotency.IdempotencyConflictException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
@@ -42,6 +47,37 @@ class GlobalExceptionHandlerTest {
 
         assertThat(problem.getStatus()).isEqualTo(HttpStatus.FORBIDDEN.value());
         assertThat(problem.getProperties()).containsEntry("code", "FORBIDDEN");
+    }
+
+    @Test
+    void shouldReturnConflictProblemDetailForIdempotencyConflict() {
+        ProblemDetail problem = handler.handleIdempotencyConflict(
+                new IdempotencyConflictException("Payload divergente")
+        );
+
+        assertThat(problem.getStatus()).isEqualTo(HttpStatus.CONFLICT.value());
+        assertThat(problem.getProperties()).containsEntry("code", "IDEMPOTENCY_CONFLICT");
+    }
+
+    @Test
+    void shouldReturnCustomProblemDetailForBusinessProblem() {
+        UUID orderId = UUID.randomUUID();
+        BusinessProblemException ex = new BusinessProblemException(
+                HttpStatus.GATEWAY_TIMEOUT,
+                "Payment Gateway Timeout",
+                "PAYMENT_TIMEOUT",
+                URI.create("https://devusa.dev/errors/payment"),
+                "Timeout no gateway",
+                Map.of("orderId", orderId.toString(), "orderStatus", "AGUARDANDO_PAGAMENTO")
+        );
+
+        ProblemDetail problem = handler.handleBusinessProblem(ex);
+
+        assertThat(problem.getStatus()).isEqualTo(HttpStatus.GATEWAY_TIMEOUT.value());
+        assertThat(problem.getProperties())
+                .containsEntry("code", "PAYMENT_TIMEOUT")
+                .containsEntry("orderId", orderId.toString())
+                .containsEntry("orderStatus", "AGUARDANDO_PAGAMENTO");
     }
 }
 

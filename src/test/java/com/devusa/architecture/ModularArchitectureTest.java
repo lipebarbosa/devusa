@@ -19,5 +19,15 @@ public class ModularArchitectureTest {
     static final ArchRule cartShouldNotDependOnPayment =
             noClasses().that().resideInAPackage("..cart..")
                     .should().dependOnClassesThat().resideInAPackage("..payment..");
+
+    @ArchTest
+    static final ArchRule paymentShouldNotDependOnOrderInternals =
+            noClasses().that().resideInAPackage("..payment..")
+                    .should().dependOnClassesThat().resideInAnyPackage(
+                            "..order.domain..",
+                            "..order.repository..",
+                            "..order.service..",
+                            "..order.controller.."
+                    );
 }
 
