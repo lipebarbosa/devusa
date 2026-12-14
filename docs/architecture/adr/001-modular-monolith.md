@@ -14,7 +14,7 @@ Uma abordagem inicial baseada diretamente em múltiplos microsserviços traria u
 
 ## Decisão
 
-Adotaremos a arquitetura de **Monólito Modular** (Modular Monolith) em uma única aplicação Spring Boot 3 / Java 21:
+Adotaremos a arquitetura de **Monólito Modular** (Modular Monolith) em uma única aplicação Spring Boot 3 / Java 25:
 
 1. **Separação por Pacotes de Bounded Contexts:**
    - `com.devusa.identity`: Autenticação, usuários e RBAC.

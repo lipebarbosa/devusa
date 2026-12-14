@@ -1,7 +1,7 @@
 # DevUsa — Plataforma E‑commerce & Showcase de Arquitetura
 
 [![Build & Test](https://github.com/SEU_USUARIO/devusa/actions/workflows/ci.yml/badge.svg)](https://github.com/SEU_USUARIO/devusa/actions)
-![Java](https://img.shields.io/badge/Java-21-orange?logo=openjdk)
+![Java](https://img.shields.io/badge/Java-25-orange?logo=openjdk)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-brightgreen?logo=springboot)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-blue?logo=postgresql)
 ![React](https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-61DAFB?logo=react)
@@ -18,7 +18,7 @@ O projeto segue o padrão **Monólito Modular** com validação contínua via **
 ```mermaid
 graph TD
     Client["Frontend (React + Vite)"] --> Gateway["API Gateway / Security Filter (JWT Stateless)"]
-    subgraph "Monólito Modular (Spring Boot 3 / Java 21)"
+    subgraph "Monólito Modular (Spring Boot 3 / Java 25)"
         Gateway --> Identity["Identity Context\n(Auth, Roles, Refresh Token SHA‑256)"]
         Gateway --> Catalog["Catalog Context\n(Products, Categories, SKUs)"]
         Gateway --> Inventory["Inventory Context\n(Lock Pessimista & Versão Otimista)"]
@@ -76,7 +76,7 @@ com.devusa/
 ## 💻 Como Executar Localmente
 
 ### Pré‑requisitos
-- Java 21 (JDK 21)
+- Java 25 (JDK 25 LTS)
 - Node.js 20+
 - Docker & Docker‑Compose (opcional para PostgreSQL local)
 
